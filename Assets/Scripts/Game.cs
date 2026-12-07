@@ -9,6 +9,7 @@ using UnityEngine;
 public class Game : MonoBehaviourPunCallbacks
 {
     public const int MinimumPlayers = 2;
+    internal const int ReconnectGraceSeconds = 60;
 
     private const int LobbyPhase = 0;
     private const int PlayingPhase = 1;
@@ -17,18 +18,23 @@ public class Game : MonoBehaviourPunCallbacks
     private const double PhotonClockPeriod = 4294967.296d;
     private const string RoundDeadlineKey = "ti_round_deadline";
     private const string RoundOutcomeKey = "ti_round_outcome";
+    private const string RoundPausedAtKey = "ti_round_paused_at";
+    private const double NotPaused = -1d;
 
     public enum RoundOutcome
     {
         None = 0,
         TimeExpired = 1,
-        TreasureSuccess = 2
+        TreasureSuccess = 2,
+        PlayerLeft = 3
     }
+
+    private enum RoundPresence { Present, Inactive, Left }
 
     [SerializeField, Range(1, 3600)]
     private int roundDurationSeconds = 600;
 
-    private double nextTimeoutAttemptAt;
+    private double nextRoundStateAttemptAt;
 
     private const string PhaseKey = "ti_phase";
     private const string RoomTokenKey = "ti_room_token";
@@ -56,6 +62,25 @@ public class Game : MonoBehaviourPunCallbacks
     }
 
     public RoundOutcome Outcome => GetRoundOutcome(PhotonNetwork.CurrentRoom);
+
+    public bool IsWaitingForReconnect
+    {
+        get
+        {
+            Room room = PhotonNetwork.CurrentRoom;
+            return HasPhase(room, PlayingPhase) && (GetPausedAt(room) >= 0d || GetPresence(room) == RoundPresence.Inactive);
+        }
+    }
+
+    public int ReconnectSecondsRemaining
+    {
+        get
+        {
+            double pausedAt = GetPausedAt(PhotonNetwork.CurrentRoom);
+            return pausedAt < 0d ? ReconnectGraceSeconds : Mathf.CeilToInt((float)Math.Max(0d,
+                ReconnectGraceSeconds - GetTimeDifference(PhotonNetwork.Time, pausedAt)));
+        }
+    }
 
     public double SecondsRemaining =>
         TryGetRoundClock(PhotonNetwork.CurrentRoom, out _, out double remaining)
@@ -112,7 +137,8 @@ public class Game : MonoBehaviourPunCallbacks
 
     internal static bool TryGetOpenRound(Room room, out string token)
     {
-        if (TryGetRoundClock(room, out token, out double remaining) && remaining > 0d)
+        if (TryGetRoundClock(room, out token, out double remaining) && remaining > 0d
+            && GetPausedAt(room) < 0d && GetPresence(room) == RoundPresence.Present)
         {
             return true;
         }
@@ -136,7 +162,14 @@ public class Game : MonoBehaviourPunCallbacks
         }
 
         token = roundToken;
-        remaining = deadline - PhotonNetwork.Time;
+        double pausedAt = GetPausedAt(room);
+        remaining = GetTimeDifference(deadline, pausedAt >= 0d ? pausedAt : PhotonNetwork.Time);
+        return true;
+    }
+
+    private static double GetTimeDifference(double later, double earlier)
+    {
+        double remaining = later - earlier;
 
         // Photon 시간이 범위 끝에서 0으로 돌아가는 경우를 보정한다.
         if (remaining > PhotonClockPeriod / 2d)
@@ -148,15 +181,18 @@ public class Game : MonoBehaviourPunCallbacks
             remaining += PhotonClockPeriod;
         }
 
-        return true;
+        return remaining;
     }
 
-    internal static Hashtable CreatePlayingRoundExpectation(string token)
+    internal static Hashtable CreatePlayingRoundExpectation(string token) => ExpectPlayingRound(token, NotPaused);
+
+    private static Hashtable ExpectPlayingRound(string token, double pausedAt)
     {
         return new Hashtable
         {
             [PhaseKey] = PlayingPhase,
-            [RoundTokenKey] = token
+            [RoundTokenKey] = token,
+            [RoundPausedAtKey] = pausedAt
         };
     }
 
@@ -174,8 +210,17 @@ public class Game : MonoBehaviourPunCallbacks
         return new Hashtable
         {
             [PhaseKey] = LobbyPhase,
+            [RoundTokenKey] = string.Empty,
+            [RoundPausedAtKey] = NotPaused,
+            [TreasureSpawnLayout.RoomKey] = new Hashtable(),
             [RoomTokenKey] = Guid.NewGuid().ToString("N")
         };
+    }
+
+    internal static bool IsResetLobby(Hashtable changedProperties)
+    {
+        return changedProperties.ContainsKey(RoomTokenKey) &&
+               HasPhase(PhotonNetwork.CurrentRoom, LobbyPhase);
     }
 
     public override void OnEnable()
@@ -233,13 +278,14 @@ public class Game : MonoBehaviourPunCallbacks
             [RoundActorsKey] = readyActors.ToArray(),
             [RoundTokenKey] = Guid.NewGuid().ToString("N"),
             [RoundDeadlineKey] = (PhotonNetwork.Time + duration) % PhotonClockPeriod,
+            [RoundPausedAtKey] = NotPaused,
             [RoundOutcomeKey] = (int)RoundOutcome.None
         };
 
         if (!TryGetComponent<TreasureCollection>(out var treasureCollection) ||
             !treasureCollection.TrySeedRound(changes))
         {
-            StartError = "Check Treasure Collection: use unique chest IDs, exactly one Final Treasure, and enabled non-trigger Box Colliders.";
+            StartError = "Check Treasure Collection: chest IDs, colliders, or spawn points are misconfigured.";
             return;
         }
 
@@ -263,6 +309,35 @@ public class Game : MonoBehaviourPunCallbacks
         }
     }
 
+    public bool RequestRoundReset()
+    {
+        Room room = PhotonNetwork.CurrentRoom;
+        if (StartPending || !CanRequestRoundEnd || !HasPhase(room, FinishedPhase) ||
+            !room.CustomProperties.TryGetValue(RoundTokenKey, out object value) ||
+            value is not string token || string.IsNullOrEmpty(token) ||
+            !TryGetComponent<TreasureCollection>(out var treasures))
+        {
+            return false;
+        }
+
+        var changes = CreateLobbyProperties();
+        changes[RoundActorsKey] = Array.Empty<int>();
+        changes[RoundDeadlineKey] = 0d;
+        changes[RoundOutcomeKey] = (int)RoundOutcome.None;
+        treasures.ClearRound(changes);
+        Coop.ClearRound(changes);
+
+        var expected = new Hashtable { [PhaseKey] = FinishedPhase, [RoundTokenKey] = token };
+        StartError = string.Empty;
+        StartPending = room.SetCustomProperties(changes, expected);
+        if (!StartPending)
+        {
+            StartError = "Could not send the round reset request. Try again.";
+        }
+
+        return StartPending;
+    }
+
     private bool CanRequestRoundEnd =>
         isActiveAndEnabled &&
         PhotonNetwork.InRoom &&
@@ -280,15 +355,64 @@ public class Game : MonoBehaviourPunCallbacks
         Room room = PhotonNetwork.CurrentRoom;
         double now = Time.unscaledTimeAsDouble;
 
-        if (now < nextTimeoutAttemptAt ||
-            !TryGetRoundClock(room, out string token, out double remaining) ||
-            remaining > 0d)
+        if (now < nextRoundStateAttemptAt ||
+            !TryGetRoundClock(room, out string token, out double remaining))
         {
             return;
         }
 
-        nextTimeoutAttemptAt = now + 0.5d;
-        RequestRoundEnd(room, token, RoundOutcome.TimeExpired);
+        double pausedAt = GetPausedAt(room);
+        RoundPresence presence = GetPresence(room);
+        double photonNow = PhotonNetwork.Time;
+        if (remaining <= 0d)
+        {
+            nextRoundStateAttemptAt = now + 0.5d;
+            RequestRoundEnd(room, token, RoundOutcome.TimeExpired, pausedAt: pausedAt);
+        }
+        else if (presence == RoundPresence.Left || presence == RoundPresence.Inactive && pausedAt >= 0d &&
+                 GetTimeDifference(photonNow, pausedAt) >= ReconnectGraceSeconds)
+        {
+            nextRoundStateAttemptAt = now + 0.5d;
+            RequestRoundEnd(room, token, RoundOutcome.PlayerLeft, pausedAt: pausedAt);
+        }
+        else if (presence == RoundPresence.Inactive && pausedAt < 0d)
+        {
+            nextRoundStateAttemptAt = now + 0.5d;
+            room.SetCustomProperties(new Hashtable { [RoundPausedAtKey] = photonNow },
+                ExpectPlayingRound(token, NotPaused));
+        }
+        else if (presence == RoundPresence.Present && pausedAt >= 0d)
+        {
+            nextRoundStateAttemptAt = now + 0.5d;
+            room.SetCustomProperties(new Hashtable
+            {
+                [RoundPausedAtKey] = NotPaused,
+                [RoundDeadlineKey] = (photonNow + remaining) % PhotonClockPeriod
+            }, ExpectPlayingRound(token, pausedAt));
+        }
+    }
+
+    private static double GetPausedAt(Room room) => room != null &&
+        room.CustomProperties.TryGetValue(RoundPausedAtKey, out object value) && value is double pausedAt
+        ? pausedAt : NotPaused;
+
+    private static RoundPresence GetPresence(Room room)
+    {
+        int[] actors = GetRoundActors(room);
+        if (actors.Length < MinimumPlayers)
+            return RoundPresence.Left;
+
+        bool inactive = false;
+        foreach (int actor in actors)
+        {
+            var player = room.GetPlayer(actor);
+            if (player == null)
+                return RoundPresence.Left;
+
+            inactive |= player.IsInactive;
+        }
+
+        return inactive ? RoundPresence.Inactive : RoundPresence.Present;
     }
 
     internal bool TryRequestTreasureSuccess(
@@ -300,8 +424,7 @@ public class Game : MonoBehaviourPunCallbacks
         }
 
         Room room = PhotonNetwork.CurrentRoom;
-        if (!TryGetRoundClock(room, out string token, out double remaining) ||
-            token != requestedRoundToken || remaining <= 0d)
+        if (!TryGetOpenRound(room, out string token) || token != requestedRoundToken)
         {
             return false;
         }
@@ -312,7 +435,7 @@ public class Game : MonoBehaviourPunCallbacks
 
     private static bool RequestRoundEnd(
         Room room, string token, RoundOutcome outcome,
-        string treasureKey = null, int claimantActorNumber = 0)
+        string treasureKey = null, int claimantActorNumber = 0, double pausedAt = NotPaused)
     {
         var changes = new Hashtable
         {
@@ -320,7 +443,7 @@ public class Game : MonoBehaviourPunCallbacks
             [RoundOutcomeKey] = (int)outcome
         };
 
-        Hashtable expected = CreatePlayingRoundExpectation(token);
+        Hashtable expected = ExpectPlayingRound(token, pausedAt);
         if (treasureKey != null)
         {
             expected[treasureKey] = 0;
@@ -338,17 +461,19 @@ public class Game : MonoBehaviourPunCallbacks
 
     public override void OnRoomPropertiesUpdate(Hashtable changedProperties)
     {
-        if (HasStarted)
+        if (changedProperties.ContainsKey(PhaseKey))
         {
             ResetStartRequest();
-            CloseStartedRoom();
         }
+
+        RefreshRoomAvailability();
     }
 
     public override void OnMasterClientSwitched(Photon.Realtime.Player newMasterClient)
     {
+        nextRoundStateAttemptAt = 0d;
         ResetStartRequest();
-        CloseStartedRoom();
+        RefreshRoomAvailability();
     }
 
     public override void OnLeftRoom()
@@ -368,7 +493,7 @@ public class Game : MonoBehaviourPunCallbacks
             response.ReturnCode != 0)
         {
             StartPending = false;
-            StartError = $"Start request rejected ({response.ReturnCode}). Try again.";
+            StartError = $"Round request rejected ({response.ReturnCode}). Try again.";
         }
     }
 
@@ -384,6 +509,19 @@ public class Game : MonoBehaviourPunCallbacks
         if (PhotonNetwork.IsMasterClient && HasStarted && room.IsOpen)
         {
             room.IsOpen = false;
+        }
+    }
+
+    private void RefreshRoomAvailability()
+    {
+        Room room = PhotonNetwork.CurrentRoom;
+        if (PhotonNetwork.IsMasterClient && HasPhase(room, LobbyPhase) && !room.IsOpen)
+        {
+            room.IsOpen = true;
+        }
+        else
+        {
+            CloseStartedRoom();
         }
     }
 

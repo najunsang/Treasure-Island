@@ -12,11 +12,20 @@ public sealed class TreasureCollection : MonoBehaviourPunCallbacks, IOnEventCall
     private const byte ClaimEventCode = 41;
     private const int Unclaimed = 0;
 
+    internal event Action<TreasureChest, int> ChestClaimed;
+
     [SerializeField] private TreasureChest[] chests = Array.Empty<TreasureChest>();
+    [SerializeField] private bool randomizeTreasureSpawns;
+    [SerializeField] private Transform commonSpawnSpots;
+    [SerializeField] private Transform rareSpawnSpots;
 
     private Interaction interaction;
     private Game game;
     private Coop coop;
+    private TreasureSpawnLayout spawnLayout;
+    private Hashtable receivedLayout;
+    private readonly Dictionary<TreasureChest, Transform> placedChests =
+        new Dictionary<TreasureChest, Transform>();
 
     public override void OnEnable()
     {
@@ -24,6 +33,11 @@ public sealed class TreasureCollection : MonoBehaviourPunCallbacks, IOnEventCall
         interaction = GetComponent<Interaction>();
         game = GetComponent<Game>();
         coop = GetComponent<Coop>();
+        spawnLayout = randomizeTreasureSpawns
+            ? new TreasureSpawnLayout(commonSpawnSpots, rareSpawnSpots)
+            : null;
+        receivedLayout = null;
+        placedChests.Clear();
 
         foreach (TreasureChest chest in chests)
         {
@@ -33,7 +47,7 @@ public sealed class TreasureCollection : MonoBehaviourPunCallbacks, IOnEventCall
             }
         }
 
-        RefreshChests();
+        RefreshChests(PhotonNetwork.CurrentRoom);
     }
 
     internal bool TrySeedRound(Hashtable changes)
@@ -66,7 +80,34 @@ public sealed class TreasureCollection : MonoBehaviourPunCallbacks, IOnEventCall
             }
         }
 
-        return finalChestCount == 1;
+        if (finalChestCount != 1)
+        {
+            return false;
+        }
+
+        if (randomizeTreasureSpawns)
+        {
+            if (spawnLayout == null || !spawnLayout.TryDraw(chests, out Hashtable layout))
+            {
+                return false;
+            }
+
+            changes[TreasureSpawnLayout.RoomKey] = layout;
+        }
+
+        return true;
+    }
+
+    internal void ClearRound(Hashtable changes)
+    {
+        foreach (TreasureChest chest in chests)
+        {
+            if (chest != null)
+            {
+                changes[ChestKey(chest.TreasureId)] = Unclaimed;
+            }
+        }
+
     }
 
     internal bool IsAvailable(TreasureChest chest)
@@ -79,6 +120,7 @@ public sealed class TreasureCollection : MonoBehaviourPunCallbacks, IOnEventCall
     private bool IsAvailable(TreasureChest chest, Room room, int actorNumber)
     {
         if (!isActiveAndEnabled ||
+            (randomizeTreasureSpawns && !chest.IsFinalTreasure && !placedChests.ContainsKey(chest)) ||
             !TryReadWinner(room, chest.TreasureId, out int winner) || winner != Unclaimed)
         {
             return false;
@@ -187,14 +229,43 @@ public sealed class TreasureCollection : MonoBehaviourPunCallbacks, IOnEventCall
     }
 
 
-    public override void OnJoinedRoom() => RefreshChests();
-    public override void OnLeftRoom() => RefreshChests();
-    public override void OnDisconnected(DisconnectCause cause) => RefreshChests();
-    public override void OnRoomPropertiesUpdate(Hashtable changedProperties) => RefreshChests();
+    public override void OnJoinedRoom() => RefreshChests(PhotonNetwork.CurrentRoom);
+    public override void OnLeftRoom() => RefreshChests(null);
+    public override void OnDisconnected(DisconnectCause cause) => RefreshChests(null);
+    public override void OnRoomPropertiesUpdate(Hashtable changedProperties) =>
+        RefreshChests(PhotonNetwork.CurrentRoom);
 
-    private void RefreshChests()
+    private void ReadLayout(Room room)
     {
-        Room room = PhotonNetwork.CurrentRoom;
+        Hashtable layout = null;
+        if (room != null && room.CustomProperties.TryGetValue(TreasureSpawnLayout.RoomKey, out object value))
+        {
+            layout = value as Hashtable;
+        }
+
+        if (ReferenceEquals(receivedLayout, layout))
+        {
+            return;
+        }
+
+        receivedLayout = layout;
+        placedChests.Clear();
+        if (layout != null && layout.Count > 0 &&
+            (spawnLayout == null || !spawnLayout.TryResolve(layout, chests, placedChests)))
+        {
+            placedChests.Clear();
+            Debug.LogError("The received treasure layout does not match this scene.", this);
+        }
+    }
+
+    private void RefreshChests(Room room)
+    {
+        if (randomizeTreasureSpawns)
+        {
+            ReadLayout(room);
+        }
+
+        bool moved = false;
         foreach (TreasureChest chest in chests)
         {
             if (chest == null)
@@ -203,12 +274,29 @@ public sealed class TreasureCollection : MonoBehaviourPunCallbacks, IOnEventCall
             }
 
             bool claimed = TryReadWinner(room, chest.TreasureId, out int winner) && winner > 0;
-            if (chest.gameObject.activeSelf == !claimed)
+            bool visible = !claimed;
+            if (randomizeTreasureSpawns && !chest.IsFinalTreasure)
+            {
+                if (placedChests.TryGetValue(chest, out Transform spot))
+                {
+                    if (chest.transform.position != spot.position || chest.transform.rotation != spot.rotation)
+                    {
+                        chest.transform.SetPositionAndRotation(spot.position, spot.rotation);
+                        moved = true;
+                    }
+                }
+                else
+                {
+                    visible = false;
+                }
+            }
+
+            if (chest.gameObject.activeSelf == visible)
             {
                 continue;
             }
 
-            chest.gameObject.SetActive(!claimed);
+            chest.gameObject.SetActive(visible);
             if (claimed)
             {
                 string message = chest.IsFinalTreasure
@@ -216,7 +304,13 @@ public sealed class TreasureCollection : MonoBehaviourPunCallbacks, IOnEventCall
                     : $"Treasure {chest.TreasureId} claimed by actor {winner} ({chest.Points} points).";
 
                 Debug.Log(message, chest);
+                ChestClaimed?.Invoke(chest, winner);
             }
+        }
+
+        if (moved)
+        {
+            Physics.SyncTransforms();
         }
     }
 
